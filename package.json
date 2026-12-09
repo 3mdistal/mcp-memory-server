@@ -1,0 +1,24 @@
+{
+  "name": "mcp-memory",
+  "version": "1.0.0",
+  "description": "Stateless MCP memory server on Cloudflare Workers + D1",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "typecheck": "tsc",
+    "types": "wrangler types",
+    "db:migrate:local": "wrangler d1 migrations apply mcp-memory --local",
+    "db:migrate:remote": "wrangler d1 migrations apply mcp-memory --remote"
+  },
+  "license": "ISC",
+  "type": "module",
+  "dependencies": {
+    "@cloudflare/workers-oauth-provider": "1.4.1",
+    "@modelcontextprotocol/server": "^2.5.0",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "typescript": "^7.0.2",
+    "wrangler": "^4.171.1"
+  }
+}
