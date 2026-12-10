@@ -239,12 +239,13 @@ const mcpApi = {
             return new Response(`GitHub user ${props.login} (id ${props.githubId}) is not allowed.`, { status: 403 });
         }
 
-        // A request with an Origin header must come from an allowed hostname (403 otherwise);
-        // a missing Origin (non-browser client) passes.
+        // A request with an Origin header must come from localhost or this server's own address
+        // (403 otherwise); a missing Origin (non-browser client) passes.
         // A fresh McpServer per request, saving notes under this user and app; no session state is kept.
         // 2025-era clients are served by the SDK's stateless fallback (no session id; GET/DELETE answer 405).
         const mcp = createMcpHandler(() => buildServer(env.DB, props), { legacy: 'stateless' });
-        return originValidationResponse(request, allowedOriginHostnames) ?? mcp.fetch(request);
+        const ownHostname = new URL(request.url).hostname;
+        return originValidationResponse(request, [...allowedOriginHostnames, ownHostname]) ?? mcp.fetch(request);
     }
 };
 

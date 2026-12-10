@@ -22,7 +22,8 @@
     }
   ],
   "vars": {
-    // Comma-separated hostnames whose browser Origin may call /mcp (port-agnostic).
+    // Comma-separated hostnames whose browser Origin may call /mcp (port-agnostic), besides the
+    // server's own address, which is always allowed.
     // Requests with no Origin header (non-browser MCP clients) are always allowed.
     "ALLOWED_ORIGIN_HOSTNAMES": "localhost,127.0.0.1,[::1]",
     // Comma-separated numeric GitHub user IDs allowed to sign in. Empty lets nobody in. Find yours as
