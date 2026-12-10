@@ -6,7 +6,6 @@ interface __BaseEnv_Env {
 	DB: D1Database;
 	ALLOWED_ORIGIN_HOSTNAMES: "localhost,127.0.0.1,[::1]";
 	ALLOWED_GITHUB_LOGINS: "";
-	MCP_RESOURCE: "http://localhost:8787/mcp";
 	GITHUB_CLIENT_ID: string;
 	GITHUB_CLIENT_SECRET: string;
 }
@@ -21,7 +20,7 @@ type StringifyValues<EnvType extends Record<string, unknown>> = {
 	[Binding in keyof EnvType]: EnvType[Binding] extends string ? EnvType[Binding] : string;
 };
 declare namespace NodeJS {
-	interface ProcessEnv extends StringifyValues<Pick<Cloudflare.Env, "ALLOWED_ORIGIN_HOSTNAMES" | "ALLOWED_GITHUB_LOGINS" | "MCP_RESOURCE" | "GITHUB_CLIENT_ID" | "GITHUB_CLIENT_SECRET">> {}
+	interface ProcessEnv extends StringifyValues<Pick<Cloudflare.Env, "ALLOWED_ORIGIN_HOSTNAMES" | "ALLOWED_GITHUB_LOGINS" | "GITHUB_CLIENT_ID" | "GITHUB_CLIENT_SECRET">> {}
 }
 declare module "*.txt" {
 	const value: string;

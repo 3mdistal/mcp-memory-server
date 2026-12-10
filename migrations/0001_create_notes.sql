@@ -3,7 +3,9 @@ CREATE TABLE notes (
   id         INTEGER PRIMARY KEY AUTOINCREMENT,
   topic      TEXT NOT NULL,
   text       TEXT NOT NULL,
-  created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+  created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+  created_by TEXT,            -- GitHub login of whoever saved it
+  deleted_at TEXT             -- set by forget; recall skips these, and clearing it brings the note back
 );
 
 -- Full-text index over topic and text. The porter tokenizer stems words, so

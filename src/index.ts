@@ -16,7 +16,8 @@ const noteSchema = z.object({
     id: z.number().int().describe('Note id; pass to forget to delete the note.'),
     topic: z.string(),
     text: z.string(),
-    created_at: z.string().describe('UTC timestamp, ISO 8601.')
+    created_at: z.string().describe('UTC timestamp, ISO 8601.'),
+    created_by: z.string().optional().describe('GitHub login of whoever saved it, when known.')
 });
 type Note = z.infer<typeof noteSchema>;
 
@@ -54,7 +55,7 @@ function toAnyWordQuery(query: string): string | undefined {
     return words.map(w => `(${(w.length < 4 ? [w] : wordForms(w)).map(f => `"${f}"`).join(' OR ')})`).join(' OR ');
 }
 
-function buildServer(db: D1Database): McpServer {
+function buildServer(db: D1Database, login: string): McpServer {
     const server = new McpServer({ name: 'mcp-memory', version: '1.0.0' }, { instructions: INSTRUCTIONS });
 
     server.registerTool(
@@ -85,8 +86,8 @@ function buildServer(db: D1Database): McpServer {
         },
         async ({ topic, text }) => {
             const row = await db
-                .prepare('INSERT INTO notes (topic, text) VALUES (?1, ?2) RETURNING id, created_at')
-                .bind(topic, text)
+                .prepare('INSERT INTO notes (topic, text, created_by) VALUES (?1, ?2, ?3) RETURNING id, created_at')
+                .bind(topic, text, login)
                 .first<{ id: number; created_at: string }>();
             if (!row) throw new Error('Insert returned no row.');
             return {
@@ -105,7 +106,7 @@ function buildServer(db: D1Database): McpServer {
                 "or the user's preferences, and whenever earlier context might change your answer. " +
                 'Matches notes containing ANY word of the query in any form (deploy, deploys, deployment), ' +
                 'searching both topic and text. ' +
-                `Returns up to ${MAX_RESULTS} notes, best match first, each with id, topic, text and created_at; ` +
+                `Returns up to ${MAX_RESULTS} notes, best match first, each with id, topic, text, created_at and, when known, created_by (who saved it); ` +
                 'returns an empty list when nothing matches.',
             inputSchema: z.object({
                 query: z
@@ -128,19 +129,21 @@ function buildServer(db: D1Database): McpServer {
             // bm25: lower is better; topic hits weigh twice as much as text hits.
             const { results } = await db
                 .prepare(
-                    `SELECT n.id, n.topic, n.text, n.created_at
+                    `SELECT n.id, n.topic, n.text, n.created_at, n.created_by
                      FROM notes_fts
                      JOIN notes AS n ON n.id = notes_fts.rowid
-                     WHERE notes_fts MATCH ?1
+                     WHERE notes_fts MATCH ?1 AND n.deleted_at IS NULL
                      ORDER BY bm25(notes_fts, 2.0, 1.0)
                      LIMIT ?2`
                 )
                 .bind(match, MAX_RESULTS)
-                .all<Note>();
-            const text = results.length
-                ? results.map(n => `[${n.id}] ${n.topic} (${n.created_at})\n${n.text}`).join('\n\n')
+                .all<Omit<Note, 'created_by'> & { created_by: string | null }>();
+            // Leave created_by out when nobody is recorded, rather than sending null.
+            const notes: Note[] = results.map(({ created_by, ...n }) => (created_by ? { ...n, created_by } : n));
+            const text = notes.length
+                ? notes.map(n => `[${n.id}] ${n.topic} (${n.created_at}${n.created_by ? `, saved by ${n.created_by}` : ''})\n${n.text}`).join('\n\n')
                 : 'No matching notes.';
-            return { content: [{ type: 'text', text }], structuredContent: { notes: results } };
+            return { content: [{ type: 'text', text }], structuredContent: { notes } };
         }
     );
 
@@ -149,25 +152,29 @@ function buildServer(db: D1Database): McpServer {
         {
             title: 'Forget a note',
             description:
-                'Permanently delete one note by id. Call this when the user asks you to forget something, ' +
+                'Forget one note by id, so recall stops returning it. The note stays in the database, marked deleted, ' +
+                'and can be restored by hand. Call this when the user asks you to forget something, ' +
                 'or when a note is wrong or outdated (then remember the corrected version). ' +
-                'Get the id from recall first. Returns the deleted note\'s id and topic, or an error if no note has that id.',
+                'Get the id from recall first. Returns the forgotten note\'s id and topic, or an error if no note has that id.',
             inputSchema: z.object({
-                id: z.number().int().positive().describe('The id of the note to delete, as returned by recall or remember.')
+                id: z.number().int().positive().describe('The id of the note to forget, as returned by recall or remember.')
             }),
             outputSchema: z.object({ id: z.number().int(), topic: z.string() }),
             annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false }
         },
         async ({ id }) => {
             const row = await db
-                .prepare('DELETE FROM notes WHERE id = ?1 RETURNING id, topic')
+                .prepare(
+                    "UPDATE notes SET deleted_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') " +
+                        'WHERE id = ?1 AND deleted_at IS NULL RETURNING id, topic'
+                )
                 .bind(id)
                 .first<{ id: number; topic: string }>();
             if (!row) {
-                return { content: [{ type: 'text', text: `No note with id ${id}; nothing was deleted.` }], isError: true };
+                return { content: [{ type: 'text', text: `No note with id ${id}, or it was already forgotten; nothing changed.` }], isError: true };
             }
             return {
-                content: [{ type: 'text', text: `Deleted note ${row.id} (topic: ${row.topic}).` }],
+                content: [{ type: 'text', text: `Forgot note ${row.id} (topic: ${row.topic}).` }],
                 structuredContent: row
             };
         }
@@ -176,16 +183,12 @@ function buildServer(db: D1Database): McpServer {
     return server;
 }
 
-// A fresh McpServer per request; no session state is kept between requests.
-// 2025-era clients are served by the SDK's stateless fallback (no session id; GET/DELETE answer 405).
-const mcp = createMcpHandler(() => buildServer(env.DB), { legacy: 'stateless' });
-
 const allowedOriginHostnames = String(env.ALLOWED_ORIGIN_HOSTNAMES ?? '')
     .split(',')
     .map(h => h.trim().toLowerCase())
     .filter(Boolean);
 
-/** Reached only with a valid access token for MCP_RESOURCE; the OAuth provider answers 401 otherwise. */
+/** Reached only with a valid access token for this address; the OAuth provider answers 401 otherwise. */
 const mcpApi = {
     async fetch(request: Request, _env: Env, ctx: ExecutionContext): Promise<Response> {
         const { pathname } = new URL(request.url);
@@ -201,17 +204,37 @@ const mcpApi = {
 
         // A request with an Origin header must come from an allowed hostname (403 otherwise);
         // a missing Origin (non-browser client) passes.
+        // A fresh McpServer per request, saving notes under this login; no session state is kept.
+        // 2025-era clients are served by the SDK's stateless fallback (no session id; GET/DELETE answer 405).
+        const mcp = createMcpHandler(() => buildServer(env.DB, props.login), { legacy: 'stateless' });
         return originValidationResponse(request, allowedOriginHostnames) ?? mcp.fetch(request);
     }
 };
 
-export default new OAuthProvider<AuthEnv>({
-    apiRoute: '/mcp',
-    apiHandler: mcpApi,
-    defaultHandler: githubHandler,
-    authorizeEndpoint: '/authorize',
-    tokenEndpoint: '/token',
-    clientRegistrationEndpoint: '/register',
-    // The URL MCP clients connect to. Every token is bound to it.
-    resourceMetadata: { resource: env.MCP_RESOURCE, resource_name: 'mcp-memory' }
-});
+// Every token is bound to the address clients connect to: https://mcp-memory.<subdomain>.workers.dev/mcp
+// once deployed, http://localhost:8787/mcp under `npm run dev`. It's read from the first request to
+// each address, so there's no URL to configure and the first deploy works before you know it.
+const providers = new Map<string, OAuthProvider<AuthEnv>>();
+
+function providerFor(resource: string): OAuthProvider<AuthEnv> {
+    let provider = providers.get(resource);
+    if (!provider) {
+        provider = new OAuthProvider<AuthEnv>({
+            apiRoute: '/mcp',
+            apiHandler: mcpApi,
+            defaultHandler: githubHandler,
+            authorizeEndpoint: '/authorize',
+            tokenEndpoint: '/token',
+            clientRegistrationEndpoint: '/register',
+            resourceMetadata: { resource, resource_name: 'mcp-memory' }
+        });
+        providers.set(resource, provider);
+    }
+    return provider;
+}
+
+export default {
+    fetch(request: Request, env: AuthEnv, ctx: ExecutionContext): Promise<Response> {
+        return providerFor(new URL('/mcp', request.url).href).fetch(request, env, ctx);
+    }
+};

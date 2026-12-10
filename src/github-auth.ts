@@ -34,8 +34,19 @@ export function isAllowedLogin(login: string): boolean {
     return allowedLogins.has(login.toLowerCase());
 }
 
+// The GitHub OAuth app's credentials, set with `npx wrangler secret put`. They aren't in wrangler.jsonc,
+// so `wrangler types` only sees them when a .dev.vars file lists them.
+declare global {
+    namespace Cloudflare {
+        interface Env {
+            GITHUB_CLIENT_ID: string;
+            GITHUB_CLIENT_SECRET: string;
+        }
+    }
+}
+
 /** The provider adds its helpers to the env it passes to defaultHandler. */
-export type AuthEnv = Env & { OAUTH_PROVIDER: OAuthHelpers };
+export type AuthEnv = Cloudflare.Env & { OAUTH_PROVIDER: OAuthHelpers };
 
 export const githubHandler = {
     async fetch(request: Request, env: AuthEnv): Promise<Response> {

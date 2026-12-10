@@ -1,9 +1,8 @@
 # mcp-memory
 
-The code from one run of [How to build your own MCP server](https://www.builder.io/blog/mcp-server). Claude Code wrote it from the article's spec and sign-in prompt; I deployed it to Cloudflare and connected Codex, Cursor and Claude to it. Read it before you run it, as the article suggests: your own run of the spec will come out different.
+The code from one run of [How to build your own MCP server](https://www.builder.io/blog/mcp-server). Claude Code wrote it from the article's spec and sign-in prompt; I deployed it to Cloudflare and connected Codex, Grok Build and Claude to it. Read it before you run it, as the article suggests: your own run of the spec will come out different.
 
-The ids in `wrangler.jsonc` are placeholders. Local development works with them as they are; before you deploy, replace them with your own, and put your GitHub login in `ALLOWED_GITHUB_LOGINS`.
-
+Local development works as it is. Before you deploy, put your GitHub login in `ALLOWED_GITHUB_LOGINS` in `wrangler.jsonc`; the first `npm run deploy` creates the database and the KV namespace for you.
 A stateless MCP server on Cloudflare Workers that stores notes in D1. Built with the MCP TypeScript SDK v2 (`@modelcontextprotocol/server`) and zod v4.
 
 - **Endpoint:** `POST /mcp` (Streamable HTTP). Each request gets a fresh server and no session is kept. It serves 2026-07-28 clients and, through the SDK's stateless fallback, 2025-era clients. `GET`/`DELETE /mcp` return 405, and other paths return 404.
@@ -12,7 +11,8 @@ A stateless MCP server on Cloudflare Workers that stores notes in D1. Built with
 - **Tools:**
   - `remember(topic, text)` saves a note and returns its `id`.
   - `recall(query)` runs a full-text search for any word of the query in any form and returns up to 10 notes, best match first.
-  - `forget(id)` deletes one note and confirms it.
+  - `forget(id)` marks one note deleted, so `recall` stops returning it, and confirms it. The row stays in D1 (see [Forgotten notes](#forgotten-notes)). It's annotated `destructiveHint: true`, so apps can ask before calling it.
+- **Who saved what:** each note records the GitHub login that saved it in `created_by`, and `recall` returns it.
 
 ## Sign-in flow
 
@@ -33,41 +33,47 @@ The GitHub token is used once to read the login and is not stored. Grants, clien
 | --- | --- | --- |
 | `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET` | secrets | From your GitHub OAuth app |
 | `ALLOWED_GITHUB_LOGINS` | var | Comma-separated GitHub logins, case-insensitive. Empty lets nobody in |
-| `MCP_RESOURCE` | var | The URL clients connect to, ending in `/mcp`. Every token is bound to it |
 | `OAUTH_KV` | KV binding | OAuth state, clients, grants and tokens |
 | `DB` | D1 binding | The notes |
 
-## Local development
+There's no URL to configure: every token is bound to the address the request came in on (`https://mcp-memory.<subdomain>.workers.dev/mcp` once deployed, `http://localhost:8787/mcp` under `npm run dev`). `wrangler.jsonc` holds no database or namespace ids, because the first deploy creates both.
 
-Create a GitHub OAuth app for local use (github.com → Settings → Developer settings → OAuth Apps → New OAuth App) with Homepage URL `http://localhost:8787` and Authorization callback URL `http://localhost:8787/callback`. Then:
+## Local development
 
 ```sh
 npm install
-cp .dev.vars.example .dev.vars              # fill in the client id/secret and your GitHub login
-npm run db:migrate:local
-npm run dev                                 # http://localhost:8787/mcp
+npm run dev        # applies migrations to the local database, then serves http://localhost:8787/mcp
 ```
 
-Local dev needs no Cloudflare login: D1 and KV are simulated, and the placeholder ids in `wrangler.jsonc` work. Connect a client (for example `npx @modelcontextprotocol/inspector`) to `http://localhost:8787/mcp`, and it opens the sign-in in your browser.
+Local dev needs no Cloudflare login: D1 and KV are simulated. To sign in locally, create a GitHub OAuth app for local use (github.com → Settings → Developer settings → OAuth Apps → New OAuth App) with Homepage URL `http://localhost:8787` and Redirect URI `http://localhost:8787/callback`, then `cp .dev.vars.example .dev.vars` and fill in its client id and secret and your GitHub login. Connect a client (for example `npx @modelcontextprotocol/inspector`) to `http://localhost:8787/mcp`, and it opens the sign-in in your browser.
 
 ## Deploy
 
+Set `ALLOWED_GITHUB_LOGINS` in `wrangler.jsonc` to your GitHub login (comma-separate more), then:
+
 ```sh
-npx wrangler d1 create mcp-memory           # paste the database_id into wrangler.jsonc
-npx wrangler kv namespace create OAUTH_KV   # paste the id into wrangler.jsonc
+npm run deploy     # creates the D1 database and KV namespace the first time, deploys, applies migrations
 ```
 
-Create a second GitHub OAuth app for production with Homepage URL `https://mcp-memory.<subdomain>.workers.dev` and callback URL `https://mcp-memory.<subdomain>.workers.dev/callback`. In `wrangler.jsonc`, set `MCP_RESOURCE` to `https://mcp-memory.<subdomain>.workers.dev/mcp` and `ALLOWED_GITHUB_LOGINS` to your login(s). Then:
+It prints the Worker's address, `https://mcp-memory.<subdomain>.workers.dev`. Create a GitHub OAuth app for it with that address as the Homepage URL and the address plus `/callback` as the Redirect URI, then store its credentials (each command deploys the change):
 
 ```sh
 npx wrangler secret put GITHUB_CLIENT_ID
 npx wrangler secret put GITHUB_CLIENT_SECRET
-npm run db:migrate:remote
-npm run deploy
 ```
 
-Then connect a client to `https://mcp-memory.<subdomain>.workers.dev/mcp`.
+Then connect a client to `https://mcp-memory.<subdomain>.workers.dev/mcp`. After changing `ALLOWED_GITHUB_LOGINS`, run `npm run deploy` again.
+
+If a first deploy fails after it created the KV namespace, the retry stops with "The KV Namespace "mcp-memory-oauth-kv" already exists". Delete that empty namespace (`npx wrangler kv namespace list`, then `npx wrangler kv namespace delete --namespace-id <id>`) and deploy again.
 
 ## Search
 
 Migration `0001` creates `notes` and an external-content FTS5 index, `notes_fts`, on `topic` and `text`, using the `porter` tokenizer. Triggers keep the index in sync with the table. SQLite's porter stemmer is not consistent across word forms: it stores "deploys" as `deploi` but "deployment" as `deploy`. To work around this, `recall` reduces each query word to a base and searches the base with common suffixes, so deploy, deploys, deployed, deploying and deployment all match each other. Results are ranked by `bm25`, and a match in the topic counts twice as much as a match in the text.
+
+## Forgotten notes
+
+`forget` sets `deleted_at` instead of deleting the row. To bring a note back:
+
+```sh
+npx wrangler d1 execute mcp-memory --remote --command "UPDATE notes SET deleted_at = NULL WHERE id = 12"
+```

@@ -3,12 +3,10 @@
   "version": "1.0.0",
   "description": "Stateless MCP memory server on Cloudflare Workers + D1",
   "scripts": {
-    "dev": "wrangler dev",
-    "deploy": "wrangler deploy",
+    "dev": "wrangler d1 migrations apply mcp-memory --local -y && wrangler dev",
+    "deploy": "wrangler deploy && wrangler d1 migrations apply mcp-memory --remote -y",
     "typecheck": "tsc",
-    "types": "wrangler types",
-    "db:migrate:local": "wrangler d1 migrations apply mcp-memory --local",
-    "db:migrate:remote": "wrangler d1 migrations apply mcp-memory --remote"
+    "types": "wrangler types"
   },
   "license": "ISC",
   "type": "module",

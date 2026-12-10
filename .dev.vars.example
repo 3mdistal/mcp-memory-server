@@ -2,4 +2,3 @@
 GITHUB_CLIENT_ID=<client id of your local GitHub OAuth app>
 GITHUB_CLIENT_SECRET=<client secret of your local GitHub OAuth app>
 ALLOWED_GITHUB_LOGINS=<your-github-login>
-MCP_RESOURCE=http://localhost:8787/mcp

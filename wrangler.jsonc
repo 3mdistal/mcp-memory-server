@@ -7,19 +7,18 @@
   "observability": { "enabled": true },
   "d1_databases": [
     {
+      // No database_id: the first `npm run deploy` creates the database, and later deploys find it by name.
       "binding": "DB",
       "database_name": "mcp-memory",
-      // Replace with the id printed by `npx wrangler d1 create mcp-memory`.
-      "database_id": "00000000-0000-0000-0000-000000000000",
       "migrations_dir": "migrations"
     }
   ],
   "kv_namespaces": [
     {
       // OAuth clients, grants and tokens (@cloudflare/workers-oauth-provider).
-      // Replace with the id printed by `npx wrangler kv namespace create OAUTH_KV`.
-      "binding": "OAUTH_KV",
-      "id": "00000000000000000000000000000000"
+      // No id: the first `npm run deploy` creates the namespace (mcp-memory-oauth-kv), and later
+      // deploys keep the one the Worker already has.
+      "binding": "OAUTH_KV"
     }
   ],
   "vars": {
@@ -27,14 +26,9 @@
     // Requests with no Origin header (non-browser MCP clients) are always allowed.
     "ALLOWED_ORIGIN_HOSTNAMES": "localhost,127.0.0.1,[::1]",
     // Comma-separated GitHub logins allowed to sign in (case-insensitive). Empty lets nobody in.
-    "ALLOWED_GITHUB_LOGINS": "your-github-login",
-    // The URL MCP clients connect to; every token is bound to it. Set it to
-    // https://mcp-memory.<your-subdomain>.workers.dev/mcp before deploying
-    // (and override it to http://localhost:8787/mcp in .dev.vars for local dev).
-    "MCP_RESOURCE": "https://mcp-memory.<your-subdomain>.workers.dev/mcp"
-  },
-  // Set with `npx wrangler secret put` for the deployed Worker, and in .dev.vars locally.
-  "secrets": {
-    "required": ["GITHUB_CLIENT_ID", "GITHUB_CLIENT_SECRET"]
+    // It's checked again on every request, so removing a login and redeploying shuts it out.
+    "ALLOWED_GITHUB_LOGINS": ""
   }
+  // Secrets GITHUB_CLIENT_ID and GITHUB_CLIENT_SECRET aren't listed here, so the first deploy can
+  // run before the GitHub OAuth app exists. Set them with `npx wrangler secret put` once it does.
 }
