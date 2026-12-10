@@ -13,25 +13,32 @@ import {
  * The Worker is the OAuth authorization server for MCP clients and an OAuth client of GitHub:
  *   GET  /authorize  consent page for the MCP client (one per authorization, can't be framed or forged)
  *   POST /authorize  on Allow, redirect to GitHub with a browser-bound state and PKCE
- *   GET  /callback   exchange GitHub's code, read the login, refuse it unless it is in
- *                    ALLOWED_GITHUB_LOGINS, otherwise issue our own grant and return to the client
+ *   GET  /callback   exchange GitHub's code, read the user, refuse them unless their numeric id is in
+ *                    ALLOWED_GITHUB_IDS, otherwise issue our own grant and return to the client
  * The consent and state cookies, the KV records and the token endpoints are the library's.
  */
 
 /** What every access token carries; the MCP handler gets it in ctx.props. */
-export type Props = { login: string; githubId: number };
+export type Props = {
+    login: string; // GitHub login at sign-in, for display
+    githubId: number; // GitHub's numeric user id: what the allowlist checks
+    app: string; // the name the MCP client registered with (Codex, Claude, ...), self-reported
+};
 
-/** Lowercased GitHub logins allowed to sign in. Empty or unset lets nobody in. */
-export const allowedLogins = new Set(
-    String(env.ALLOWED_GITHUB_LOGINS ?? '')
+/**
+ * Numeric GitHub user ids allowed to sign in. Ids, not logins: a login can be renamed and then
+ * registered by someone else, but an id never changes hands. Empty or unset lets nobody in.
+ */
+export const allowedIds = new Set(
+    String(env.ALLOWED_GITHUB_IDS ?? '')
         .split(',')
-        .map(login => login.trim().toLowerCase())
-        .filter(Boolean)
+        .map(id => id.trim())
+        .filter(id => /^\d+$/.test(id))
+        .map(Number)
 );
 
-/** GitHub logins are case-insensitive. */
-export function isAllowedLogin(login: string): boolean {
-    return allowedLogins.has(login.toLowerCase());
+export function isAllowedId(githubId: number): boolean {
+    return allowedIds.has(githubId);
 }
 
 // The GitHub OAuth app's credentials, set with `npx wrangler secret put`. They aren't in wrangler.jsonc,
@@ -123,18 +130,24 @@ async function githubCallback(request: Request, oauth: OAuthHelpers): Promise<Re
     const user = await githubUser(code, data.verifier, callbackUrl(request));
     if (!user) return page(502, 'Sign-in failed', '<p>GitHub did not confirm who you are. Start again from your MCP client.</p>', headers);
 
-    if (!isAllowedLogin(user.login)) {
-        console.warn(`Refused sign-in for GitHub login ${user.login} (id ${user.id}): not in ALLOWED_GITHUB_LOGINS.`);
+    if (!isAllowedId(user.id)) {
+        console.warn(`Refused sign-in for GitHub login ${user.login} (id ${user.id}): not in ALLOWED_GITHUB_IDS.`);
         return page(
             403,
             'Access refused',
-            `<p>The GitHub account <strong>${escape(user.login)}</strong> is not allowed to use this server.</p>` +
-                '<p>No access was granted. You can close this tab.</p>',
+            `<p>The GitHub account <strong>${escape(user.login)}</strong> (user ID <strong>${user.id}</strong>) ` +
+                'is not allowed to use this server.</p>' +
+                `<p>No access was granted. To be let in, send ${user.id} to whoever runs this server.</p>`,
             headers
         );
     }
 
-    const props: Props = { login: user.login, githubId: user.id };
+    // The name the app gave when it registered itself, such as "Codex" or "Claude". Unverified, so it's
+    // a label for notes, never a permission.
+    const client = await oauth.lookupClient(authRequest.clientId);
+    const app = client?.clientName?.trim().slice(0, 100) || 'an unnamed app';
+
+    const props: Props = { login: user.login, githubId: user.id, app };
     const { redirectTo } = await oauth.completeAuthorization({
         request: authRequest,
         userId: String(user.id), // numeric id: stable across renames, never contains ':'
@@ -208,7 +221,7 @@ function consentPage(details: ConsentDescription, handle: string): string {
         `<h1>Allow <strong>${name}</strong> to use mcp-memory?</h1>
 <p>${origin} Access will be sent to <strong>${escape(details.redirectHost)}</strong>.</p>
 ${loopback}
-<p>It will be able to save, search and delete your notes. Next you'll sign in with GitHub; only approved GitHub accounts get in.</p>
+<p>It will be able to save, search, forget and restore your notes. Next you'll sign in with GitHub; only approved GitHub accounts get in.</p>
 <form method="post" action="/authorize">
   <input type="hidden" name="handle" value="${escape(handle)}">
   <button name="decision" value="deny">Deny</button>

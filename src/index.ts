@@ -2,22 +2,23 @@ import { env } from 'cloudflare:workers';
 import OAuthProvider from '@cloudflare/workers-oauth-provider';
 import { createMcpHandler, McpServer, originValidationResponse } from '@modelcontextprotocol/server';
 import * as z from 'zod';
-import { type AuthEnv, githubHandler, isAllowedLogin, type Props } from './github-auth';
+import { type AuthEnv, githubHandler, isAllowedId, type Props } from './github-auth';
 
 const INSTRUCTIONS = `This server is a long-term memory that persists across conversations.
 
 - When the user states a decision ("we'll use Postgres", "ship on Fridays") or a preference ("I prefer tabs", "keep answers short"), call remember to save it, with a short topic and the statement in your own words, complete enough to make sense later without this conversation.
 - Before answering a question about past work, earlier decisions, or the user's preferences, call recall with the key words of the question and base your answer on what it returns. If nothing comes back, say you have no record rather than guessing.
-- When a saved note turns out wrong or the user retracts it, call forget with its id, then remember the corrected version if there is one.`;
+- When a saved note turns out wrong or the user retracts it, call forget with its id, then remember the corrected version if there is one. If the user wants a forgotten note back, call restore with its id.`;
 
 const MAX_RESULTS = 10;
 
 const noteSchema = z.object({
-    id: z.number().int().describe('Note id; pass to forget to delete the note.'),
+    id: z.number().int().describe('Note id; pass to forget to remove the note.'),
     topic: z.string(),
     text: z.string(),
     created_at: z.string().describe('UTC timestamp, ISO 8601.'),
-    created_by: z.string().optional().describe('GitHub login of whoever saved it, when known.')
+    created_by: z.string().optional().describe('GitHub login of whoever saved it, when known.'),
+    created_with: z.string().optional().describe('Name of the app it was saved with, as the app registered itself, when known.')
 });
 type Note = z.infer<typeof noteSchema>;
 
@@ -55,7 +56,7 @@ function toAnyWordQuery(query: string): string | undefined {
     return words.map(w => `(${(w.length < 4 ? [w] : wordForms(w)).map(f => `"${f}"`).join(' OR ')})`).join(' OR ');
 }
 
-function buildServer(db: D1Database, login: string): McpServer {
+function buildServer(db: D1Database, user: Props): McpServer {
     const server = new McpServer({ name: 'mcp-memory', version: '1.0.0' }, { instructions: INSTRUCTIONS });
 
     server.registerTool(
@@ -86,8 +87,8 @@ function buildServer(db: D1Database, login: string): McpServer {
         },
         async ({ topic, text }) => {
             const row = await db
-                .prepare('INSERT INTO notes (topic, text, created_by) VALUES (?1, ?2, ?3) RETURNING id, created_at')
-                .bind(topic, text, login)
+                .prepare('INSERT INTO notes (topic, text, created_by, created_with) VALUES (?1, ?2, ?3, ?4) RETURNING id, created_at')
+                .bind(topic, text, user.login, user.app)
                 .first<{ id: number; created_at: string }>();
             if (!row) throw new Error('Insert returned no row.');
             return {
@@ -106,7 +107,8 @@ function buildServer(db: D1Database, login: string): McpServer {
                 "or the user's preferences, and whenever earlier context might change your answer. " +
                 'Matches notes containing ANY word of the query in any form (deploy, deploys, deployment), ' +
                 'searching both topic and text. ' +
-                `Returns up to ${MAX_RESULTS} notes, best match first, each with id, topic, text, created_at and, when known, created_by (who saved it); ` +
+                `Returns up to ${MAX_RESULTS} notes, best match first, each with id, topic, text, created_at and, when known, ` +
+                'created_by (who saved it) and created_with (the app they saved it with); ' +
                 'returns an empty list when nothing matches.',
             inputSchema: z.object({
                 query: z
@@ -129,19 +131,25 @@ function buildServer(db: D1Database, login: string): McpServer {
             // bm25: lower is better; topic hits weigh twice as much as text hits.
             const { results } = await db
                 .prepare(
-                    `SELECT n.id, n.topic, n.text, n.created_at, n.created_by
+                    `SELECT n.id, n.topic, n.text, n.created_at, n.created_by, n.created_with
                      FROM notes_fts
                      JOIN notes AS n ON n.id = notes_fts.rowid
                      WHERE notes_fts MATCH ?1 AND n.deleted_at IS NULL
-                     ORDER BY bm25(notes_fts, 2.0, 1.0)
+                     ORDER BY bm25(notes_fts, 2.0, 1.0), n.created_at DESC
                      LIMIT ?2`
                 )
                 .bind(match, MAX_RESULTS)
-                .all<Omit<Note, 'created_by'> & { created_by: string | null }>();
-            // Leave created_by out when nobody is recorded, rather than sending null.
-            const notes: Note[] = results.map(({ created_by, ...n }) => (created_by ? { ...n, created_by } : n));
+                .all<Omit<Note, 'created_by' | 'created_with'> & { created_by: string | null; created_with: string | null }>();
+            // Leave created_by and created_with out when nothing is recorded, rather than sending null.
+            const notes: Note[] = results.map(({ created_by, created_with, ...n }) => ({
+                ...n,
+                ...(created_by ? { created_by } : {}),
+                ...(created_with ? { created_with } : {})
+            }));
+            const savedBy = (n: Note) =>
+                n.created_by ? `, saved by ${n.created_by}${n.created_with ? ` with ${n.created_with}` : ''}` : '';
             const text = notes.length
-                ? notes.map(n => `[${n.id}] ${n.topic} (${n.created_at}${n.created_by ? `, saved by ${n.created_by}` : ''})\n${n.text}`).join('\n\n')
+                ? notes.map(n => `[${n.id}] ${n.topic} (${n.created_at}${savedBy(n)})\n${n.text}`).join('\n\n')
                 : 'No matching notes.';
             return { content: [{ type: 'text', text }], structuredContent: { notes } };
         }
@@ -152,8 +160,8 @@ function buildServer(db: D1Database, login: string): McpServer {
         {
             title: 'Forget a note',
             description:
-                'Forget one note by id, so recall stops returning it. The note stays in the database, marked deleted, ' +
-                'and can be restored by hand. Call this when the user asks you to forget something, ' +
+                'Forget one note by id, so recall stops returning it. The note stays in the database, marked forgotten, ' +
+                'and restore brings it back. Call this when the user asks you to forget something, ' +
                 'or when a note is wrong or outdated (then remember the corrected version). ' +
                 'Get the id from recall first. Returns the forgotten note\'s id and topic, or an error if no note has that id.',
             inputSchema: z.object({
@@ -174,7 +182,36 @@ function buildServer(db: D1Database, login: string): McpServer {
                 return { content: [{ type: 'text', text: `No note with id ${id}, or it was already forgotten; nothing changed.` }], isError: true };
             }
             return {
-                content: [{ type: 'text', text: `Forgot note ${row.id} (topic: ${row.topic}).` }],
+                content: [{ type: 'text', text: `Forgot note ${row.id} (topic: ${row.topic}). restore with id ${row.id} brings it back.` }],
+                structuredContent: row
+            };
+        }
+    );
+
+    server.registerTool(
+        'restore',
+        {
+            title: 'Restore a forgotten note',
+            description:
+                'Bring back a note that forget removed, by its id, so recall finds it again. ' +
+                'Call this when the user asks to undo a forget or wants a forgotten note back. ' +
+                'The id is in forget\'s reply. Returns the restored note\'s id and topic, or an error if no forgotten note has that id.',
+            inputSchema: z.object({
+                id: z.number().int().positive().describe('The id of the forgotten note, as forget returned it.')
+            }),
+            outputSchema: z.object({ id: z.number().int(), topic: z.string() }),
+            annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false }
+        },
+        async ({ id }) => {
+            const row = await db
+                .prepare('UPDATE notes SET deleted_at = NULL WHERE id = ?1 AND deleted_at IS NOT NULL RETURNING id, topic')
+                .bind(id)
+                .first<{ id: number; topic: string }>();
+            if (!row) {
+                return { content: [{ type: 'text', text: `No forgotten note with id ${id}; nothing changed.` }], isError: true };
+            }
+            return {
+                content: [{ type: 'text', text: `Restored note ${row.id} (topic: ${row.topic}).` }],
                 structuredContent: row
             };
         }
@@ -196,17 +233,17 @@ const mcpApi = {
 
         const props = ctx.props as Props; // set by completeAuthorization() at sign-in
 
-        // The allowlist is checked at sign-in and again here, so removing a login from
-        // ALLOWED_GITHUB_LOGINS cuts off tokens already issued to it.
-        if (!isAllowedLogin(props.login)) {
-            return new Response(`GitHub account ${props.login} is not allowed.`, { status: 403 });
+        // The allowlist is checked at sign-in and again here, so removing an id from
+        // ALLOWED_GITHUB_IDS cuts off tokens already issued to it.
+        if (!isAllowedId(props.githubId)) {
+            return new Response(`GitHub user ${props.login} (id ${props.githubId}) is not allowed.`, { status: 403 });
         }
 
         // A request with an Origin header must come from an allowed hostname (403 otherwise);
         // a missing Origin (non-browser client) passes.
-        // A fresh McpServer per request, saving notes under this login; no session state is kept.
+        // A fresh McpServer per request, saving notes under this user and app; no session state is kept.
         // 2025-era clients are served by the SDK's stateless fallback (no session id; GET/DELETE answer 405).
-        const mcp = createMcpHandler(() => buildServer(env.DB, props.login), { legacy: 'stateless' });
+        const mcp = createMcpHandler(() => buildServer(env.DB, props), { legacy: 'stateless' });
         return originValidationResponse(request, allowedOriginHostnames) ?? mcp.fetch(request);
     }
 };
